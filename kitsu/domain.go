@@ -2,8 +2,8 @@ package kitsu
 
 import (
 	"context"
-	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
@@ -19,9 +19,6 @@ import (
 // kitsu:// URIs by routing to the operations Register installs. The same
 // Domain also builds the standalone kitsu binary (see cli.NewApp), so the
 // binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the kitsu driver. It carries no state; the per-run client is
@@ -36,10 +33,10 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "kitsu",
-			Short:  "A command line for kitsu.",
-			Long: `A command line for kitsu.
+			Short:  "A command line for kitsu.io anime and manga.",
+			Long: `A command line for kitsu.io anime and manga.
 
-kitsu reads public kitsu data over plain HTTPS, shapes it into
+kitsu reads public Kitsu data over plain HTTPS, shapes it into
 clean records, and prints output that pipes into the rest of your tools. No API
 key, nothing to run alongside it.`,
 			Site: Host,
@@ -48,28 +45,26 @@ key, nothing to run alongside it.`,
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `kitsu page` and
-	// `ant get kitsu://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// anime: single anime by numeric ID.
+	kit.Handle(app, kit.OpMeta{Name: "anime", Group: "read", Single: true,
+		Summary: "Fetch an anime by numeric ID", URIType: "anime", Resolver: true,
+		Args: []kit.Arg{{Name: "id", Help: "anime numeric ID"}}}, getAnime)
 
-	// List op: members of a page, the home of `kitsu links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// kitsu://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// manga: single manga by numeric ID.
+	kit.Handle(app, kit.OpMeta{Name: "manga", Group: "read", Single: true,
+		Summary: "Fetch a manga by numeric ID", URIType: "manga", Resolver: true,
+		Args: []kit.Arg{{Name: "id", Help: "manga numeric ID"}}}, getManga)
+
+	// top: list top N anime by rating.
+	kit.Handle(app, kit.OpMeta{Name: "top", Group: "read", List: true,
+		Summary: "List top anime by average rating"}, getTop)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -88,40 +83,51 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type animeInput struct {
+	ID     string  `kit:"arg" help:"anime numeric ID"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type mangaInput struct {
+	ID     string  `kit:"arg" help:"manga numeric ID"`
+	Client *Client `kit:"inject"`
+}
+
+type topInput struct {
+	Limit  int     `kit:"flag,inherit" help:"max results" default:"10"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func getAnime(ctx context.Context, in animeInput, emit func(*Anime) error) error {
+	a, err := in.Client.GetAnime(ctx, in.ID)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
+	return emit(a)
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func getManga(ctx context.Context, in mangaInput, emit func(*Manga) error) error {
+	m, err := in.Client.GetManga(ctx, in.ID)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	return emit(m)
+}
+
+func getTop(ctx context.Context, in topInput, emit func(*Anime) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	animes, err := in.Client.TopAnime(ctx, limit)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, a := range animes {
+		if err := emit(a); err != nil {
 			return err
 		}
 	}
@@ -130,44 +136,60 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 
 // --- Resolver: the URI-native string functions, pure and network-free ---
 
-// Classify turns any accepted input — a bare path or a full kitsu.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns any accepted input into the canonical (type, id).
+// Numeric string -> "anime"; "m:" prefix + digits -> "manga"; otherwise "anime".
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized kitsu reference: %q", input)
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("empty kitsu reference")
 	}
-	return "page", id, nil
+
+	// "m:" prefix -> manga
+	if strings.HasPrefix(input, "m:") {
+		rest := strings.TrimPrefix(input, "m:")
+		if isNumeric(rest) {
+			return "manga", rest, nil
+		}
+	}
+
+	// Pure digits -> anime
+	if isNumeric(input) {
+		return "anime", input, nil
+	}
+
+	// Fallback -> anime
+	return "anime", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "anime":
+		return "https://" + Host + "/anime/" + id, nil
+	case "manga":
+		return "https://" + Host + "/manga/" + id, nil
+	default:
 		return "", errs.Usage("kitsu has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+// isNumeric reports whether s consists solely of ASCII digits.
+func isNumeric(s string) bool {
+	if s == "" {
+		return false
 	}
-	return strings.Trim(input, "/")
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts a library error into the kit error kind that carries the
+// right exit code.
 func mapErr(err error) error {
 	return err
 }

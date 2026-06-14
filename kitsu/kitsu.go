@@ -1,5 +1,5 @@
 // Package kitsu is the library behind the kitsu command line:
-// the HTTP client, request shaping, and the typed data models for kitsu.
+// the HTTP client, request shaping, and the typed data models for kitsu.io.
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
@@ -9,27 +9,25 @@ package kitsu
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
+	"strconv"
 	"time"
 )
 
 // DefaultUserAgent identifies the client to kitsu. A real, honest
 // User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "kitsu/dev (+https://github.com/tamnd/kitsu-cli)"
+const DefaultUserAgent = "kitsu-cli/dev (+https://github.com/tamnd/kitsu-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at kitsu.com; change it once you
-// know the real endpoints you want to read.
-const Host = "kitsu.com"
+// Host is the site this client talks to.
+const Host = "kitsu.io"
 
 // BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+const BaseURL = "https://" + Host + "/api/edge"
 
-// Client talks to kitsu over HTTP.
+// Client talks to kitsu.io over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
@@ -83,6 +81,7 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/vnd.api+json")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -123,78 +122,177 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on kitsu.com. It is a stand-in for the typed records you
-// will model from the real kitsu endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `kitsu cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- Output types ---
+
+// Anime is a single anime record from kitsu.io/api/edge/anime.
+type Anime struct {
+	ID           string `kit:"id" json:"id"`
+	Title        string `json:"title"`
+	Synopsis     string `json:"synopsis"`
+	Rating       string `json:"rating"`
+	EpisodeCount int    `json:"episode_count"`
+	Status       string `json:"status"`
+	StartDate    string `json:"start_date"`
+	EndDate      string `json:"end_date"`
+	Poster       string `json:"poster"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
+// Manga is a single manga record from kitsu.io/api/edge/manga.
+type Manga struct {
+	ID           string `kit:"id" json:"id"`
+	Title        string `json:"title"`
+	Synopsis     string `json:"synopsis"`
+	Rating       string `json:"rating"`
+	ChapterCount int    `json:"chapter_count"`
+	VolumeCount  int    `json:"volume_count"`
+	Status       string `json:"status"`
+	StartDate    string `json:"start_date"`
+	EndDate      string `json:"end_date"`
+}
+
+// Category is a single category from kitsu.io/api/edge/categories.
+type Category struct {
+	ID         string `kit:"id" json:"id"`
+	Title      string `json:"title"`
+	MediaCount int    `json:"media_count"`
+}
+
+// --- Wire structs for JSON:API decoding ---
+
+type animeAttrs struct {
+	CanonicalTitle string `json:"canonicalTitle"`
+	Synopsis       string `json:"synopsis"`
+	AverageRating  string `json:"averageRating"`
+	EpisodeCount   int    `json:"episodeCount"`
+	Status         string `json:"status"`
+	StartDate      string `json:"startDate"`
+	EndDate        string `json:"endDate"`
+	PosterImage    struct {
+		Small string `json:"small"`
+	} `json:"posterImage"`
+}
+
+type mangaAttrs struct {
+	CanonicalTitle string `json:"canonicalTitle"`
+	Synopsis       string `json:"synopsis"`
+	AverageRating  string `json:"averageRating"`
+	ChapterCount   int    `json:"chapterCount"`
+	VolumeCount    int    `json:"volumeCount"`
+	Status         string `json:"status"`
+	StartDate      string `json:"startDate"`
+	EndDate        string `json:"endDate"`
+}
+
+type categoryAttrs struct {
+	Title          string `json:"title"`
+	TotalMediaCount int   `json:"totalMediaCount"`
+}
+
+type singleAnimeResp struct {
+	Data struct {
+		ID         string     `json:"id"`
+		Attributes animeAttrs `json:"attributes"`
+	} `json:"data"`
+}
+
+type listAnimeResp struct {
+	Data []struct {
+		ID         string     `json:"id"`
+		Attributes animeAttrs `json:"attributes"`
+	} `json:"data"`
+}
+
+type singleMangaResp struct {
+	Data struct {
+		ID         string     `json:"id"`
+		Attributes mangaAttrs `json:"attributes"`
+	} `json:"data"`
+}
+
+type listCategoryResp struct {
+	Data []struct {
+		ID         string        `json:"id"`
+		Attributes categoryAttrs `json:"attributes"`
+	} `json:"data"`
+}
+
+// --- API methods ---
+
+// GetAnime fetches a single anime by numeric ID.
+func (c *Client) GetAnime(ctx context.Context, id string) (*Anime, error) {
+	url := BaseURL + "/anime/" + id
 	body, err := c.Get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+	var resp singleAnimeResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode anime: %w", err)
+	}
+	a := resp.Data.Attributes
+	return &Anime{
+		ID:           resp.Data.ID,
+		Title:        a.CanonicalTitle,
+		Synopsis:     a.Synopsis,
+		Rating:       a.AverageRating,
+		EpisodeCount: a.EpisodeCount,
+		Status:       a.Status,
+		StartDate:    a.StartDate,
+		EndDate:      a.EndDate,
+		Poster:       a.PosterImage.Small,
+	}, nil
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
+// GetManga fetches a single manga by numeric ID.
+func (c *Client) GetManga(ctx context.Context, id string) (*Manga, error) {
+	url := BaseURL + "/manga/" + id
+	body, err := c.Get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+	var resp singleMangaResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode manga: %w", err)
+	}
+	m := resp.Data.Attributes
+	return &Manga{
+		ID:           resp.Data.ID,
+		Title:        m.CanonicalTitle,
+		Synopsis:     m.Synopsis,
+		Rating:       m.AverageRating,
+		ChapterCount: m.ChapterCount,
+		VolumeCount:  m.VolumeCount,
+		Status:       m.Status,
+		StartDate:    m.StartDate,
+		EndDate:      m.EndDate,
+	}, nil
+}
+
+// TopAnime fetches the top N anime sorted by averageRating descending.
+func (c *Client) TopAnime(ctx context.Context, limit int) ([]*Anime, error) {
+	url := BaseURL + "/anime?sort=-averageRating&page[limit]=" + strconv.Itoa(limit)
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	var resp listAnimeResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode anime list: %w", err)
+	}
+	out := make([]*Anime, 0, len(resp.Data))
+	for _, d := range resp.Data {
+		a := d.Attributes
+		out = append(out, &Anime{
+			ID:           d.ID,
+			Title:        a.CanonicalTitle,
+			Synopsis:     a.Synopsis,
+			Rating:       a.AverageRating,
+			EpisodeCount: a.EpisodeCount,
+			Status:       a.Status,
+			StartDate:    a.StartDate,
+			EndDate:      a.EndDate,
+			Poster:       a.PosterImage.Small,
+		})
 	}
 	return out, nil
-}
-
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
 }
